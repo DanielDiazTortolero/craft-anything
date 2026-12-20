@@ -2540,7 +2540,7 @@ Gaps found while using the app for real projects.
 - [x] Check whether a private browser outlives an abrupt exit on Windows (its Job Object may not
       be killed when closed); add a watcher there if it does. It did: a killed `web-site-open` run
       left all 12 of Chromium's processes and the profile. The watcher now runs on Windows too: it
-      stops the child's process tree and every process naming the profile (which also finds a
+      stops the child's process tree and every process running on the profile (which also finds a
       browser the first process handed off to), then deletes the profile. Windows unit tests and
       the same killed run, live
       — claimed: DanielDiazTortolero, branch bugfix/r2.9-windows-browser-ends-with-app

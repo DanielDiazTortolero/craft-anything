@@ -82,8 +82,8 @@ fn keep_awake_while(owner: u32, every: std::time::Duration) -> Option<KeepAwake>
 /// private browser's profile), if this process ends without stopping it: a crash, a kill, a force
 /// quit, or an exit right after the drop that only asked the supervisor to stop it (#810). On
 /// Windows the Job Object holding the child goes on without this process, so the watcher stops the
-/// child's process tree and every process whose command line names `leftover`: Chromium names its
-/// profile in each of its processes, so this also finds a browser the first process handed off to.
+/// child's process tree and every process started with `leftover` as its `--user-data-dir`: each of
+/// a Chromium browser's processes is, so this also finds a browser the first process handed off to.
 /// The watcher ends by itself once the group is gone; keep the returned process with the child, as
 /// dropping it stops the watcher. `None` where there's no watcher.
 pub fn end_with_this_process(child: &RunningProcess, leftover: Option<&std::path::Path>) -> Option<RunningProcess> {
@@ -126,29 +126,37 @@ case "${d##*/}" in craft-*) rm -rf -- "$d" ;; esac"#;
 fn end_with_owner_on_windows(owner: u32, child: u32, leftover: Option<&std::path::Path>, every_secs: u32) -> Option<RunningProcess> {
     // The owner and the child are opened once and their handles kept, so Windows can't give their
     // ids to other processes while they're watched; an owner already gone counts as gone, as in the
-    // Unix watcher's first check. A child that ended before the watcher started may have left its
-    // id to another program: with a folder, only a child that names it counts. The watcher ends
-    // once the child is gone and nothing names the folder (a profile's name ends in 16 random hex
-    // digits, so it never names a sibling's). Only a folder named craft-* is ever deleted. Values
-    // come in the environment, so a path needs no quoting.
+    // Unix watcher's first check. Only a process started with the folder as its whole
+    // --user-data-dir counts as using it: not one that only mentions its path, nor one on a longer
+    // path that starts with it. A child that ended before the watcher started may have left its id
+    // to another program, so with a folder only a child using it counts. The watcher ends once the
+    // child is gone and nothing uses the folder. Only a folder named craft-* is ever deleted, tried
+    // again for a while if a file in it is still open. Values come in the environment, so a path
+    // needs no quoting.
     const SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'
 $d = $env:CRAFT_WATCH_FOLDER
-function Named { if ($d) { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.Contains($d) } } }
+$u = '--user-data-dir="?' + [regex]::Escape($d) + '(?=$|["\s])'
+function Users { if ($d) { Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $u } } }
 $o = Get-Process -Id $env:CRAFT_WATCH_OWNER -ErrorAction SilentlyContinue
 if ($o) { $null = $o.Handle }
 $c = Get-Process -Id $env:CRAFT_WATCH_CHILD -ErrorAction SilentlyContinue
-if ($c) { $null = $c.Handle; if ($d -and -not (@(Named) | Where-Object { $_.ProcessId -eq $c.Id })) { $c = $null } }
+if ($c) { $null = $c.Handle; if ($d -and -not (@(Users) | Where-Object { $_.ProcessId -eq $c.Id })) { $c = $null } }
 while ($o -and -not $o.WaitForExit([int]$env:CRAFT_WATCH_EVERY * 1000)) {
-  if ((-not $c -or $c.HasExited) -and @(Named).Count -eq 0) { exit 0 }
+  if ((-not $c -or $c.HasExited) -and @(Users).Count -eq 0) { exit 0 }
 }
 $ErrorActionPreference = 'Continue'
 if ($c -and -not $c.HasExited) { taskkill.exe /PID $c.Id /T /F 2>$null | Out-Null }
 for ($i = 0; $i -lt 10; $i++) {
-  $n = @(Named); if ($n.Count -eq 0) { break }
-  $n | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+  $n = @(Users); if ($n.Count -eq 0) { break }
+  $n | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F 2>$null | Out-Null }
   Start-Sleep -Seconds 1
 }
-if ($d -and (Split-Path -Leaf $d) -like 'craft-*') { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }"#;
+if ($d -and (Split-Path -Leaf $d) -like 'craft-*') {
+  for ($i = 0; $i -lt 10 -and (Test-Path -LiteralPath $d); $i++) {
+    Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $d) { Start-Sleep -Seconds 1 }
+  }
+}"#;
     let leftover = leftover.map(|p| p.display().to_string()).unwrap_or_default();
     Process::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
@@ -203,13 +211,18 @@ mod tests {
         assert!(guard.0.wait_timeout(Duration::from_secs(15)).is_some(), "the helper ends by itself once its owner is gone");
     }
 
-    /// A program that runs `secs` seconds. On Windows its command line names `folder`, as each
-    /// process of a Chromium browser names its profile.
+    /// A program that runs `secs` seconds. On Windows its command line passes `folder` as its
+    /// `--user-data-dir`, as each process of a Chromium browser does with its profile.
     #[cfg(any(unix, windows))]
     fn sleeper(secs: u32, folder: Option<&std::path::Path>) -> RunningProcess {
+        sleeper_noting(secs, &folder.map(|f| format!("--user-data-dir={}", f.display())).unwrap_or_default())
+    }
+
+    /// [`sleeper`] with `note` at the end of its command line on Windows.
+    #[cfg(any(unix, windows))]
+    fn sleeper_noting(secs: u32, note: &str) -> RunningProcess {
         let p = if cfg!(windows) {
-            let named = folder.map(|f| format!(" # {}", f.display())).unwrap_or_default();
-            Process::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &format!("Start-Sleep -Seconds {secs}{named}")])
+            Process::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &format!("Start-Sleep -Seconds {secs} # {note}")])
         } else {
             Process::new("sleep").arg(secs.to_string())
         };
@@ -282,13 +295,35 @@ mod tests {
         assert!(dir.path().exists(), "only a craft-* folder is deleted");
     }
 
+    /// On Windows only a process using the profile is stopped: not one that only mentions its path,
+    /// nor a browser on a longer path that starts with it.
+    #[cfg(windows)]
+    #[test]
+    fn processes_not_using_the_profile_run_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("craft-browser-test");
+        std::fs::create_dir(&profile).unwrap();
+        let mut owner = sleeper(60, None);
+        let mut child = sleeper(60, Some(&profile));
+        let mut mentions = sleeper_noting(60, &format!("open {}", profile.display()));
+        let mut sibling = sleeper(60, Some(&dir.path().join("craft-browser-test-backup")));
+        let mut watch = end_with_owner(owner.pid(), child.pid(), Some(&profile), 1).expect("the watcher starts");
+        assert!(watch.wait_timeout(Duration::from_secs(2)).is_none(), "watching while the owner runs");
+        assert!(owner.kill_and_wait(Duration::from_secs(5)), "the stand-in owner stops");
+        assert!(child.wait_timeout(Duration::from_secs(15)).is_some(), "the browser using the profile is stopped");
+        assert!(watch.wait_timeout(Duration::from_secs(15)).is_some(), "the watcher ends");
+        assert!(mentions.wait_timeout(Duration::from_millis(10)).is_none(), "a process that only mentions the profile runs on");
+        assert!(sibling.wait_timeout(Duration::from_millis(10)).is_none(), "a browser on a longer path runs on");
+        assert!(!profile.exists(), "the profile is deleted");
+    }
+
     /// On Windows a browser's first process can hand it to another and exit (`hands_off`): the
-    /// watcher goes on while that one names the profile, and stops it once the owner is gone.
+    /// watcher goes on while that one uses the profile, and stops it once the owner is gone.
     #[cfg(windows)]
     #[test]
     fn a_handed_off_browser_ends_with_its_owner() {
-        // The "browser" names the profile in its command line and writes its id to a file.
-        const LAUNCHER: &str = "Start-Process powershell -WindowStyle Hidden -ArgumentList ('-NoProfile -NonInteractive -Command Set-Content -LiteralPath $env:CRAFT_TEST_PID -Value $PID; Start-Sleep -Seconds 60 # ' + $env:CRAFT_TEST_PROFILE)";
+        // The "browser" is started with the profile as its --user-data-dir and writes its id to a file.
+        const LAUNCHER: &str = "Start-Process powershell -WindowStyle Hidden -ArgumentList ('-NoProfile -NonInteractive -Command Set-Content -LiteralPath $env:CRAFT_TEST_PID -Value $PID; Start-Sleep -Seconds 60 # --user-data-dir=' + $env:CRAFT_TEST_PROFILE)";
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("craft-browser-test");
         std::fs::create_dir(&profile).unwrap();
